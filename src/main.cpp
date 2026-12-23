@@ -1,0 +1,623 @@
+#include <QApplication>
+#include <QCloseEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QMainWindow>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QShortcut>
+#include <QTabWidget>
+#include <QTextDocument>
+#include <QTextStream>
+#include <QTextCursor>
+#include <QMenu>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QCheckBox>
+#include <QDialog>
+#include <QLineEdit>
+#include <QLabel>
+#include <QMenuBar>
+#include <QStatusBar>
+#include <QSettings>
+#include <QPainter>
+#include <QAbstractTextDocumentLayout>
+#include <QTextBlock>
+#include <QMouseEvent>
+#include <QSet>
+#include <QSplitter>
+#include <QTabBar>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <functional>
+
+namespace {
+
+struct Document {
+    QPlainTextEdit *editor = nullptr;
+    QString path;
+    QSet<int> breakpoints;
+};
+
+class LineNumberEditor;
+
+class LineNumberArea final : public QWidget {
+public:
+    explicit LineNumberArea(LineNumberEditor *editor);
+    QSize sizeHint() const override;
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+private:
+    LineNumberEditor *editor;
+};
+
+class LineNumberEditor final : public QPlainTextEdit {
+public:
+    explicit LineNumberEditor(QWidget *parent = nullptr) : QPlainTextEdit(parent) {
+        setAcceptDrops(true);
+        viewport()->setAcceptDrops(true);
+        lineNumberArea = new LineNumberArea(this);
+        connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { updateLineNumberAreaWidth(); });
+        connect(this, &QPlainTextEdit::updateRequest, this,
+                [this](const QRect &rect, int dy) { updateLineNumberArea(rect, dy); });
+        connect(this, &QPlainTextEdit::cursorPositionChanged, this,
+                [this] { lineNumberArea->update(); });
+        updateLineNumberAreaWidth();
+    }
+
+    int lineNumberAreaWidth() const {
+        int digits = 1;
+        int max = qMax(1, blockCount());
+        while (max >= 10) {
+            max /= 10;
+            ++digits;
+        }
+        return 24 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits;
+    }
+
+    void setBreakpoints(QSet<int> *marks) { breakpoints = marks; lineNumberArea->update(); }
+    std::function<void(const QStringList &)> onFilesDropped;
+    void paintLineNumbers(QPaintEvent *event) {
+        QPainter painter(lineNumberArea);
+        painter.fillRect(event->rect(), palette().alternateBase());
+        QTextBlock block = firstVisibleBlock();
+        int blockNumber = block.blockNumber();
+        int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+        int bottom = top + qRound(blockBoundingRect(block).height());
+        while (block.isValid() && top <= event->rect().bottom()) {
+            if (block.isVisible() && bottom >= event->rect().top()) {
+                painter.setPen(palette().color(QPalette::Text));
+                if (breakpoints && breakpoints->contains(blockNumber)) {
+                    painter.setPen(Qt::NoPen);
+                    painter.setBrush(QColor(210, 45, 45));
+                    painter.drawEllipse(QPoint(9, top + fontMetrics().height() / 2), 5, 5);
+                    painter.setBrush(Qt::NoBrush);
+                    painter.setPen(palette().color(QPalette::Text));
+                }
+                painter.drawText(18, top, lineNumberArea->width() - 22, fontMetrics().height(),
+                                 Qt::AlignRight, QString::number(blockNumber + 1));
+            }
+            block = block.next();
+            top = bottom;
+            bottom = top + qRound(blockBoundingRect(block).height());
+            ++blockNumber;
+        }
+    }
+
+    void toggleBreakpointAt(int y) {
+        QTextBlock block = firstVisibleBlock();
+        int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+        while (block.isValid()) {
+            const int bottom = top + qRound(blockBoundingRect(block).height());
+            if (y >= top && y < bottom) {
+                const int line = block.blockNumber();
+                if (breakpoints && breakpoints->contains(line))
+                    breakpoints->remove(line);
+                else
+                    breakpoints->insert(line);
+                lineNumberArea->update();
+                return;
+            }
+            block = block.next();
+            top = bottom;
+        }
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override {
+        if (event->mimeData()->hasUrls()) event->acceptProposedAction();
+        else QPlainTextEdit::dragEnterEvent(event);
+    }
+    void dropEvent(QDropEvent *event) override {
+        QStringList paths;
+        for (const auto &url : event->mimeData()->urls())
+            if (url.isLocalFile()) paths.push_back(url.toLocalFile());
+        if (!paths.isEmpty() && onFilesDropped) {
+            onFilesDropped(paths);
+            event->acceptProposedAction();
+        } else QPlainTextEdit::dropEvent(event);
+    }
+    void resizeEvent(QResizeEvent *event) override {
+        QPlainTextEdit::resizeEvent(event);
+        const QRect contents = contentsRect();
+        lineNumberArea->setGeometry(QRect(contents.left(), contents.top(), lineNumberAreaWidth(), contents.height()));
+    }
+
+private:
+    LineNumberArea *lineNumberArea = nullptr;
+    QSet<int> *breakpoints = nullptr;
+    void updateLineNumberAreaWidth() { setViewportMargins(lineNumberAreaWidth(), 0, 0, 0); }
+    void updateLineNumberArea(const QRect &rect, int dy) {
+        if (dy)
+            lineNumberArea->scroll(0, dy);
+        else
+            lineNumberArea->update(0, rect.y(), lineNumberArea->width(), rect.height());
+        if (rect.contains(viewport()->rect()))
+            updateLineNumberAreaWidth();
+    }
+    friend class LineNumberArea;
+};
+
+LineNumberArea::LineNumberArea(LineNumberEditor *editor) : QWidget(editor), editor(editor) {}
+QSize LineNumberArea::sizeHint() const { return QSize(editor->lineNumberAreaWidth(), 0); }
+void LineNumberArea::paintEvent(QPaintEvent *event) { editor->paintLineNumbers(event); }
+void LineNumberArea::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton)
+        editor->toggleBreakpointAt(event->position().toPoint().y());
+    QWidget::mousePressEvent(event);
+}
+
+class FindReplaceDialog final : public QDialog {
+public:
+    explicit FindReplaceDialog(QWidget *parent = nullptr) : QDialog(parent) {
+        setWindowTitle("Find and Replace");
+        setModal(false);
+
+        auto *layout = new QVBoxLayout(this);
+        auto *findRow = new QHBoxLayout;
+        findRow->addWidget(new QLabel("Find:", this));
+        findInput = new QLineEdit(this);
+        findRow->addWidget(findInput);
+        layout->addLayout(findRow);
+
+        auto *replaceRow = new QHBoxLayout;
+        replaceRow->addWidget(new QLabel("Replace with:", this));
+        replaceInput = new QLineEdit(this);
+        replaceRow->addWidget(replaceInput);
+        layout->addLayout(replaceRow);
+
+        caseSensitive = new QCheckBox("Case sensitive", this);
+        wholeWord = new QCheckBox("Exact word", this);
+        auto *options = new QHBoxLayout;
+        options->addWidget(caseSensitive);
+        options->addWidget(wholeWord);
+        layout->addLayout(options);
+
+        auto *buttons = new QHBoxLayout;
+        auto *findNext = new QPushButton("Find next", this);
+        auto *replaceOne = new QPushButton("Replace", this);
+        auto *replaceAll = new QPushButton("Replace all", this);
+        buttons->addWidget(findNext);
+        buttons->addWidget(replaceOne);
+        buttons->addWidget(replaceAll);
+        layout->addLayout(buttons);
+
+        connect(findNext, &QPushButton::clicked, this, [this] { if (onFind) onFind(); });
+        connect(replaceOne, &QPushButton::clicked, this, [this] { if (onReplace) onReplace(); });
+        connect(replaceAll, &QPushButton::clicked, this, [this] { if (onReplaceAll) onReplaceAll(); });
+    }
+
+    QString findText() const { return findInput->text(); }
+    QString replacementText() const { return replaceInput->text(); }
+    bool isCaseSensitive() const { return caseSensitive->isChecked(); }
+    bool isWholeWord() const { return wholeWord->isChecked(); }
+
+    std::function<void()> onFind;
+    std::function<void()> onReplace;
+    std::function<void()> onReplaceAll;
+
+private:
+    QLineEdit *findInput = nullptr;
+    QLineEdit *replaceInput = nullptr;
+    QCheckBox *caseSensitive = nullptr;
+    QCheckBox *wholeWord = nullptr;
+};
+
+} // namespace
+
+class NotepadWindow final : public QMainWindow {
+public:
+    NotepadWindow() {
+        QCoreApplication::setOrganizationName("Hypatia");
+        QCoreApplication::setApplicationName("Hypatia");
+        wordWrapEnabled = QSettings().value("editor/wordWrap", true).toBool();
+        setWindowTitle("Hypatia");
+        resize(900, 650);
+        setAcceptDrops(true);
+
+        leftTabs = makeTabWidget();
+        setCentralWidget(leftTabs);
+        activeTabs = leftTabs;
+
+        auto *fileMenu = menuBar()->addMenu("&File");
+        addAction(fileMenu, "&New tab", QKeySequence::New, [this] { newDocument(); });
+        addAction(fileMenu, "&Open…", QKeySequence::Open, [this] { openDocument(); });
+        fileMenu->addSeparator();
+        addAction(fileMenu, "&Save", QKeySequence::Save, [this] { saveCurrent(); });
+        addAction(fileMenu, "Save &As…", QKeySequence::SaveAs, [this] { saveCurrentAs(); });
+        fileMenu->addSeparator();
+        addAction(fileMenu, "&Close tab", QKeySequence("Ctrl+W"), [this] { closeCurrentTab(); });
+        addAction(fileMenu, "E&xit", QKeySequence::Quit, [this] { close(); });
+
+        auto *editMenu = menuBar()->addMenu("&Edit");
+        addAction(editMenu, "&Find and Replace…", QKeySequence::Find, [this] { showFindReplace(); });
+
+        auto *viewMenu = menuBar()->addMenu("&View");
+        auto *wrapAction = viewMenu->addAction("Word wrap");
+        wrapAction->setCheckable(true);
+        wrapAction->setChecked(wordWrapEnabled);
+        connect(wrapAction, &QAction::toggled, this, [this](bool enabled) {
+            wordWrapEnabled = enabled;
+            QSettings().setValue("editor/wordWrap", enabled);
+            for (auto *pane : {leftTabs, rightTabs}) if (pane)
+                for (int i = 0; i < pane->count(); ++i)
+                    qobject_cast<QPlainTextEdit *>(pane->widget(i))->setLineWrapMode(enabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+        });
+
+        auto *orientationMenu = viewMenu->addMenu("Split orientation");
+        auto *vertical = orientationMenu->addAction("Vertical (side by side)");
+        auto *horizontal = orientationMenu->addAction("Horizontal (top and bottom)");
+        vertical->setCheckable(true); horizontal->setCheckable(true); vertical->setChecked(true);
+        connect(vertical, &QAction::triggered, this, [this, vertical, horizontal] { vertical->setChecked(true); horizontal->setChecked(false); setOrientation(Qt::Horizontal); });
+        connect(horizontal, &QAction::triggered, this, [this, vertical, horizontal] { horizontal->setChecked(true); vertical->setChecked(false); setOrientation(Qt::Vertical); });
+        newDocument();
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        for (auto *pane : {leftTabs, rightTabs}) {
+            if (!pane) continue;
+            bool belongsToPane = watched == pane || watched == pane->tabBar();
+            for (int i = 0; i < pane->count() && !belongsToPane; ++i) {
+                auto *editor = qobject_cast<QPlainTextEdit *>(pane->widget(i));
+                belongsToPane = watched == editor || watched == editor->viewport();
+            }
+            if (belongsToPane) { activeTabs = pane; break; }
+        }
+        if (event->type() == QEvent::DragEnter) {
+            auto *drag = static_cast<QDragEnterEvent *>(event);
+            if (drag->mimeData()->hasUrls()) { drag->acceptProposedAction(); return true; }
+        }
+        if (event->type() == QEvent::Drop) {
+            auto *drop = static_cast<QDropEvent *>(event);
+            QStringList paths;
+            for (const auto &url : drop->mimeData()->urls())
+                if (url.isLocalFile()) paths.push_back(url.toLocalFile());
+            if (!paths.isEmpty()) {
+                for (const auto &path : paths) openDocumentPath(path);
+                drop->acceptProposedAction();
+                return true;
+            }
+        }
+        return QMainWindow::eventFilter(watched, event);
+    }
+
+    void closeEvent(QCloseEvent *event) override {
+        for (auto *pane : {leftTabs, rightTabs}) if (pane)
+        while (pane->count() > 0) {
+            if (!closeTab(pane, pane->count() - 1)) {
+                event->ignore();
+                return;
+            }
+        }
+        event->accept();
+    }
+
+private:
+    QTabWidget *leftTabs = nullptr;
+    QTabWidget *rightTabs = nullptr;
+    QTabWidget *activeTabs = nullptr;
+    QSplitter *splitter = nullptr;
+    Qt::Orientation splitOrientation = Qt::Horizontal;
+    FindReplaceDialog *findDialog = nullptr;
+    bool wordWrapEnabled = true;
+
+    static void addAction(QMenu *menu, const QString &label, const QKeySequence &shortcut,
+                          const std::function<void()> &callback) {
+        auto *action = menu->addAction(label);
+        action->setShortcut(shortcut);
+        QObject::connect(action, &QAction::triggered, menu, callback);
+    }
+
+    QTabWidget *makeTabWidget() {
+        auto *pane = new QTabWidget(this);
+        pane->setTabsClosable(true); pane->setMovable(true);
+        pane->setAcceptDrops(true);
+        pane->installEventFilter(this);
+        pane->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
+        pane->tabBar()->setAcceptDrops(true);
+        pane->tabBar()->installEventFilter(this);
+        connect(pane, &QTabWidget::tabCloseRequested, this, [this, pane](int i) { closeTab(pane, i); });
+        connect(pane, &QTabWidget::currentChanged, this, [this, pane] { if (pane->currentIndex() >= 0) activeTabs = pane; updateWindowTitle(); });
+        connect(pane->tabBar(), &QTabBar::customContextMenuRequested, this, [this, pane](const QPoint &pos) {
+            const int index = pane->tabBar()->tabAt(pos); if (index < 0) return;
+            pane->setCurrentIndex(index); activeTabs = pane;
+            QMenu menu(this); auto *move = menu.addAction("Move to other view");
+            if (menu.exec(pane->tabBar()->mapToGlobal(pos)) == move) moveToOtherView(pane, index);
+        });
+        return pane;
+    }
+
+    Document *currentDocument() const {
+        if (!activeTabs || activeTabs->currentIndex() < 0)
+            return nullptr;
+        return static_cast<Document *>(activeTabs->widget(activeTabs->currentIndex())->property("document").value<void *>());
+    }
+
+    void newDocument(const QString &path = {}) {
+        auto *document = new Document;
+        document->editor = new LineNumberEditor(activeTabs);
+        static_cast<LineNumberEditor *>(document->editor)->setBreakpoints(&document->breakpoints);
+        document->editor->installEventFilter(this);
+        document->editor->viewport()->installEventFilter(this);
+        static_cast<LineNumberEditor *>(document->editor)->setAcceptDrops(true);
+        static_cast<LineNumberEditor *>(document->editor)->onFilesDropped = [this](const QStringList &paths) {
+            for (const auto &path : paths) openDocumentPath(path);
+        };
+        document->editor->setLineWrapMode(wordWrapEnabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+        document->path = path;
+        connect(document->editor, &QPlainTextEdit::modificationChanged, this,
+                [this, document] { updateTabTitle(document); });
+        const int index = activeTabs->addTab(document->editor, tabLabel(document));
+        activeTabs->widget(index)->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
+        activeTabs->setCurrentIndex(index);
+        updateWindowTitle();
+    }
+
+    QString tabLabel(const Document *document) const {
+        const QString name = document->path.isEmpty() ? "Untitled" : QFileInfo(document->path).fileName();
+        return document->editor->document()->isModified() ? name + "*" : name;
+    }
+
+    void updateTabTitle(Document *document) {
+        for (auto *pane : {leftTabs, rightTabs}) if (pane)
+            for (int i = 0; i < pane->count(); ++i)
+                if (pane->widget(i)->property("document").value<void *>() == document) pane->setTabText(i, tabLabel(document));
+        updateWindowTitle();
+    }
+
+    void updateWindowTitle() {
+        auto *document = currentDocument();
+        setWindowTitle(document ? tabLabel(document) + " — Hypatia" : "Hypatia");
+    }
+
+    void openDocument() {
+        const QString path = QFileDialog::getOpenFileName(this, "Open text file");
+        if (path.isEmpty())
+            return;
+        openDocumentPath(path);
+    }
+
+    void openDocumentPath(const QString &path) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QMessageBox::warning(this, "Open failed", file.errorString());
+            return;
+        }
+        QTextStream stream(&file);
+        newDocument(path);
+        auto *document = currentDocument();
+        document->editor->setPlainText(stream.readAll());
+        document->editor->document()->setModified(false);
+        updateTabTitle(document);
+    }
+
+    bool saveDocument(Document *document, bool askPath) {
+        if (!document)
+            return false;
+        QString path = document->path;
+        if (askPath || path.isEmpty()) {
+            path = QFileDialog::getSaveFileName(this, "Save text file", path);
+            if (path.isEmpty())
+                return false;
+        }
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QMessageBox::warning(this, "Save failed", file.errorString());
+            return false;
+        }
+        QTextStream stream(&file);
+        stream << document->editor->toPlainText();
+        if (stream.status() != QTextStream::Ok) {
+            QMessageBox::warning(this, "Save failed", "Could not write the file.");
+            return false;
+        }
+        document->path = path;
+        document->editor->document()->setModified(false);
+        updateTabTitle(document);
+        return true;
+    }
+
+    void saveCurrent() { saveDocument(currentDocument(), false); }
+    void saveCurrentAs() { saveDocument(currentDocument(), true); }
+
+    bool confirmSave(Document *document) {
+        if (!document || !document->editor->document()->isModified())
+            return true;
+        const QString name = document->path.isEmpty() ? "Untitled" : QFileInfo(document->path).fileName();
+        const auto choice = QMessageBox::question(
+            this, "Unsaved changes", "Save changes to " + name + "?",
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+        if (choice == QMessageBox::Cancel)
+            return false;
+        return choice == QMessageBox::Discard || saveDocument(document, false);
+    }
+
+    bool closeTab(QTabWidget *pane, int index) {
+        if (index < 0 || index >= pane->count())
+            return true;
+        auto *editor = qobject_cast<QPlainTextEdit *>(pane->widget(index));
+        auto *document = static_cast<Document *>(editor->property("document").value<void *>());
+        if (!confirmSave(document))
+            return false;
+        pane->removeTab(index);
+        bool stillOpen = false;
+        for (auto *p : {leftTabs, rightTabs}) if (p)
+            for (int i = 0; i < p->count(); ++i) stillOpen |= p->widget(i)->property("document").value<void *>() == document;
+        if (!stillOpen) delete document;
+        editor->deleteLater();
+        if (rightTabs && (leftTabs->count() == 0 || rightTabs->count() == 0))
+            collapseSplit();
+        updateWindowTitle();
+        return true;
+    }
+
+    void closeCurrentTab() { if (activeTabs) closeTab(activeTabs, activeTabs->currentIndex()); }
+
+    void setOrientation(Qt::Orientation orientation) {
+        splitOrientation = orientation;
+        if (splitter) splitter->setOrientation(orientation);
+    }
+
+    void collapseSplit() {
+        if (!rightTabs) return;
+        while (rightTabs->count() > 0) {
+            QWidget *widget = rightTabs->widget(0);
+            rightTabs->removeTab(0);
+            leftTabs->addTab(widget, tabLabel(static_cast<Document *>(widget->property("document").value<void *>())));
+        }
+        auto *oldSplitter = splitter;
+        rightTabs = nullptr; splitter = nullptr; activeTabs = leftTabs;
+        setCentralWidget(leftTabs);
+        oldSplitter->deleteLater();
+        updateWindowTitle();
+    }
+
+    void moveToOtherView(QTabWidget *source, int index) {
+        if (!rightTabs) {
+            rightTabs = makeTabWidget();
+            splitter = new QSplitter(splitOrientation, this);
+            splitter->addWidget(leftTabs); splitter->addWidget(rightTabs);
+            setCentralWidget(splitter);
+        }
+        QTabWidget *target = source == leftTabs ? rightTabs : leftTabs;
+        QWidget *widget = source->widget(index);
+        auto *document = static_cast<Document *>(widget->property("document").value<void *>());
+        const int total = leftTabs->count() + rightTabs->count();
+        if (total == 1) {
+            auto *clone = new LineNumberEditor(target);
+            clone->setDocument(document->editor->document());
+            clone->installEventFilter(this);
+            clone->viewport()->installEventFilter(this);
+            clone->setBreakpoints(&document->breakpoints);
+            clone->setAcceptDrops(true);
+            clone->onFilesDropped = [this](const QStringList &paths) { for (const auto &path : paths) openDocumentPath(path); };
+            clone->setLineWrapMode(wordWrapEnabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+            clone->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
+            target->addTab(clone, tabLabel(document));
+        } else {
+            source->removeTab(index);
+            target->addTab(widget, tabLabel(document));
+            if (source->count() == 0) { collapseSplit(); return; }
+        }
+        target->setCurrentIndex(target->count() - 1);
+        activeTabs = target;
+    }
+
+    void showFindReplace() {
+        if (!findDialog) {
+            findDialog = new FindReplaceDialog(this);
+            findDialog->onFind = [this] { findNext(); };
+            findDialog->onReplace = [this] { replaceCurrent(); };
+            findDialog->onReplaceAll = [this] { replaceAll(); };
+        }
+        findDialog->show();
+        findDialog->raise();
+        findDialog->activateWindow();
+    }
+
+    QRegularExpression searchExpression() const {
+        const QString term = findDialog->findText();
+        if (term.isEmpty())
+            return {};
+        QString pattern = QRegularExpression::escape(term);
+        if (findDialog->isWholeWord())
+            pattern = "\\b(?:" + pattern + ")\\b";
+        QRegularExpression::PatternOptions options = QRegularExpression::UseUnicodePropertiesOption;
+        if (!findDialog->isCaseSensitive())
+            options |= QRegularExpression::CaseInsensitiveOption;
+        return QRegularExpression(pattern, options);
+    }
+
+    void findNext() {
+        auto *document = currentDocument();
+        if (!document || !findDialog)
+            return;
+        const auto expression = searchExpression();
+        if (!expression.isValid() || expression.pattern().isEmpty())
+            return;
+        auto *editor = document->editor;
+        auto cursor = editor->textCursor();
+        cursor = editor->document()->find(expression, cursor);
+        if (cursor.isNull()) {
+            cursor = QTextCursor(editor->document());
+            cursor.movePosition(QTextCursor::Start);
+            cursor = editor->document()->find(expression, cursor);
+        }
+        if (cursor.isNull()) {
+            statusBar()->showMessage("Text not found", 2500);
+            return;
+        }
+        editor->setTextCursor(cursor);
+        editor->setFocus();
+    }
+
+    void replaceCurrent() {
+        auto *document = currentDocument();
+        if (!document || !findDialog)
+            return;
+        auto cursor = document->editor->textCursor();
+        const auto expression = searchExpression();
+        const auto match = expression.match(cursor.selectedText());
+        if (cursor.hasSelection() && match.hasMatch() && match.capturedStart() == 0 &&
+            match.capturedLength() == cursor.selectedText().size()) {
+            cursor.insertText(findDialog->replacementText());
+        }
+        findNext();
+    }
+
+    void replaceAll() {
+        auto *document = currentDocument();
+        if (!document || !findDialog)
+            return;
+        const auto expression = searchExpression();
+        if (!expression.isValid() || expression.pattern().isEmpty())
+            return;
+        auto *editor = document->editor;
+        const QString original = editor->toPlainText();
+        QString changed = original;
+        changed.replace(expression, findDialog->replacementText());
+        if (changed != original)
+            editor->setPlainText(changed);
+        auto matches = expression.globalMatch(original);
+        int count = 0;
+        while (matches.hasNext()) {
+            matches.next();
+            ++count;
+        }
+        statusBar()->showMessage(QString("Replaced %1 occurrence(s)").arg(count), 2500);
+    }
+};
+
+int main(int argc, char *argv[]) {
+    QApplication app(argc, argv);
+    app.setApplicationName("Hypatia");
+    NotepadWindow window;
+    window.show();
+    return app.exec();
+}
