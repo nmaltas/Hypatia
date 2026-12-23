@@ -33,6 +33,7 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QMimeData>
+#include <QDrag>
 #include <functional>
 
 namespace {
@@ -228,6 +229,43 @@ private:
     QCheckBox *wholeWord = nullptr;
 };
 
+class PaneTabBar final : public QTabBar {
+public:
+    explicit PaneTabBar(QWidget *parent = nullptr) : QTabBar(parent) { setAcceptDrops(true); }
+    QTabWidget *pane = nullptr;
+protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        pressedIndex = tabAt(event->pos());
+        pressPosition = event->pos();
+        QTabBar::mousePressEvent(event);
+    }
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (pressedIndex >= 0 && (event->buttons() & Qt::LeftButton) &&
+            (event->pos() - pressPosition).manhattanLength() >= QApplication::startDragDistance()) {
+            auto *mime = new QMimeData;
+            mime->setData("application/x-hypatia-tab", QByteArray::number(reinterpret_cast<quintptr>(this)) + ':' + QByteArray::number(pressedIndex));
+            auto *drag = new QDrag(this);
+            drag->setMimeData(mime);
+            pressedIndex = -1;
+            drag->exec(Qt::MoveAction);
+            return;
+        }
+        QTabBar::mouseMoveEvent(event);
+    }
+private:
+    int pressedIndex = -1;
+    QPoint pressPosition;
+};
+
+class PaneTabWidget final : public QTabWidget {
+public:
+    explicit PaneTabWidget(QWidget *parent = nullptr) : QTabWidget(parent) {
+        auto *bar = new PaneTabBar(this);
+        bar->pane = this;
+        setTabBar(bar);
+    }
+};
+
 } // namespace
 
 class NotepadWindow final : public QMainWindow {
@@ -291,10 +329,37 @@ protected:
         }
         if (event->type() == QEvent::DragEnter) {
             auto *drag = static_cast<QDragEnterEvent *>(event);
+            if (drag->mimeData()->hasFormat("application/x-hypatia-tab")) {
+                drag->acceptProposedAction();
+                return true;
+            }
             if (drag->mimeData()->hasUrls()) { drag->acceptProposedAction(); return true; }
+        }
+        if (event->type() == QEvent::DragMove) {
+            auto *drag = static_cast<QDragMoveEvent *>(event);
+            if (drag->mimeData()->hasFormat("application/x-hypatia-tab") || drag->mimeData()->hasUrls()) {
+                drag->acceptProposedAction();
+                return true;
+            }
         }
         if (event->type() == QEvent::Drop) {
             auto *drop = static_cast<QDropEvent *>(event);
+            if (drop->mimeData()->hasFormat("application/x-hypatia-tab")) {
+                const auto parts = drop->mimeData()->data("application/x-hypatia-tab").split(':');
+                if (parts.size() == 2) {
+                    auto *sourceBar = reinterpret_cast<PaneTabBar *>(parts[0].toULongLong());
+                    auto *source = sourceBar ? sourceBar->pane : nullptr;
+                    const int from = parts[1].toInt();
+                    if (source && activeTabs) {
+                        int insertion = -1;
+                        if (watched == activeTabs->tabBar())
+                            insertion = activeTabs->tabBar()->tabAt(drop->position().toPoint());
+                        moveTab(source, from, activeTabs, insertion);
+                        drop->acceptProposedAction();
+                        return true;
+                    }
+                }
+            }
             QStringList paths;
             for (const auto &url : drop->mimeData()->urls())
                 if (url.isLocalFile()) paths.push_back(url.toLocalFile());
@@ -335,8 +400,8 @@ private:
     }
 
     QTabWidget *makeTabWidget() {
-        auto *pane = new QTabWidget(this);
-        pane->setTabsClosable(true); pane->setMovable(true);
+        auto *pane = new PaneTabWidget(this);
+        pane->setTabsClosable(true); pane->setMovable(false);
         pane->setAcceptDrops(true);
         pane->installEventFilter(this);
         pane->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -499,13 +564,28 @@ private:
     }
 
     void moveToOtherView(QTabWidget *source, int index) {
+        moveTab(source, index, source == leftTabs ? (rightTabs ? rightTabs : nullptr) : leftTabs);
+    }
+
+    void moveTab(QTabWidget *source, int index, QTabWidget *target, int insertionIndex = -1) {
+        if (target == source && !rightTabs) return;
         if (!rightTabs) {
             rightTabs = makeTabWidget();
             splitter = new QSplitter(splitOrientation, this);
             splitter->addWidget(leftTabs); splitter->addWidget(rightTabs);
             setCentralWidget(splitter);
+            if (source == leftTabs) target = rightTabs;
         }
-        QTabWidget *target = source == leftTabs ? rightTabs : leftTabs;
+        if (!target || target == source) {
+            if (target == source && insertionIndex >= 0 && insertionIndex < target->count())
+                target->tabBar()->moveTab(index, insertionIndex);
+            return;
+        }
+        if (target != leftTabs && target != rightTabs) target = source == leftTabs ? rightTabs : leftTabs;
+        if (target == source) target = source == leftTabs ? rightTabs : leftTabs;
+        if (!target) return;
+        if (insertionIndex < 0) insertionIndex = target->count();
+        insertionIndex = qBound(0, insertionIndex, target->count());
         QWidget *widget = source->widget(index);
         auto *document = static_cast<Document *>(widget->property("document").value<void *>());
         const int total = leftTabs->count() + rightTabs->count();
@@ -519,10 +599,10 @@ private:
             clone->onFilesDropped = [this](const QStringList &paths) { for (const auto &path : paths) openDocumentPath(path); };
             clone->setLineWrapMode(wordWrapEnabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
             clone->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
-            target->addTab(clone, tabLabel(document));
+            target->insertTab(insertionIndex, clone, tabLabel(document));
         } else {
             source->removeTab(index);
-            target->addTab(widget, tabLabel(document));
+            target->insertTab(insertionIndex, widget, tabLabel(document));
             if (source->count() == 0) { collapseSplit(); return; }
         }
         target->setCurrentIndex(target->count() - 1);
