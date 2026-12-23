@@ -40,8 +40,13 @@ namespace {
 
 struct Document {
     QPlainTextEdit *editor = nullptr;
+    QList<QPlainTextEdit *> views;
+    QString text;
+    int viewCount = 0;
     QString path;
     QSet<int> breakpoints;
+    bool modified = false;
+    bool syncing = false;
 };
 
 class LineNumberEditor;
@@ -427,6 +432,7 @@ private:
     void newDocument(const QString &path = {}) {
         auto *document = new Document;
         document->editor = new LineNumberEditor(activeTabs);
+        registerDocumentView(document, document->editor);
         static_cast<LineNumberEditor *>(document->editor)->setBreakpoints(&document->breakpoints);
         document->editor->installEventFilter(this);
         document->editor->viewport()->installEventFilter(this);
@@ -446,7 +452,7 @@ private:
 
     QString tabLabel(const Document *document) const {
         const QString name = document->path.isEmpty() ? "Untitled" : QFileInfo(document->path).fileName();
-        return document->editor->document()->isModified() ? name + "*" : name;
+        return document->modified ? name + "*" : name;
     }
 
     void updateTabTitle(Document *document) {
@@ -495,13 +501,16 @@ private:
         newDocument(path);
         auto *document = currentDocument();
         document->editor->setPlainText(stream.readAll());
-        document->editor->document()->setModified(false);
+        document->modified = false;
+        for (auto *view : document->views) view->document()->setModified(false);
         updateTabTitle(document);
     }
 
     void addDocumentView(Document *document) {
         auto *view = new LineNumberEditor(activeTabs);
-        view->setDocument(document->editor->document());
+        view->setPlainText(document->text);
+        view->document()->setModified(document->modified);
+        registerDocumentView(document, view);
         view->setBreakpoints(&document->breakpoints);
         view->setLineWrapMode(wordWrapEnabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
         view->setAcceptDrops(true);
@@ -513,6 +522,37 @@ private:
         const int index = activeTabs->addTab(view, tabLabel(document));
         view->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
         activeTabs->setCurrentIndex(index);
+    }
+
+    void registerDocumentView(Document *document, QPlainTextEdit *view) {
+        ++document->viewCount;
+        document->views.push_back(view);
+        connect(view, &QPlainTextEdit::textChanged, this, [this, document, view] {
+            if (document->syncing) return;
+            document->syncing = true;
+            document->text = view->toPlainText();
+            document->modified = view->document()->isModified();
+            for (auto *other : document->views) {
+                if (!other || other == view || other->toPlainText() == document->text) continue;
+                const auto oldCursor = other->textCursor();
+                const int position = qMin(oldCursor.position(), document->text.size());
+                const int anchor = qMin(oldCursor.anchor(), document->text.size());
+                other->setPlainText(document->text);
+                auto cursor = other->textCursor();
+                cursor.setPosition(anchor);
+                cursor.setPosition(position, QTextCursor::KeepAnchor);
+                other->setTextCursor(cursor);
+                other->document()->setModified(document->modified);
+            }
+            document->syncing = false;
+            updateTabTitle(document);
+        });
+        connect(view, &QObject::destroyed, this, [document] {
+            --document->viewCount;
+            if (document->viewCount == 0) {
+                delete document;
+            }
+        });
     }
 
     bool saveDocument(Document *document, bool askPath) {
@@ -530,13 +570,14 @@ private:
             return false;
         }
         QTextStream stream(&file);
-        stream << document->editor->toPlainText();
+        stream << document->text;
         if (stream.status() != QTextStream::Ok) {
             QMessageBox::warning(this, "Save failed", "Could not write the file.");
             return false;
         }
         document->path = path;
-        document->editor->document()->setModified(false);
+        document->modified = false;
+        for (auto *view : document->views) view->document()->setModified(false);
         updateTabTitle(document);
         return true;
     }
@@ -545,7 +586,7 @@ private:
     void saveCurrentAs() { saveDocument(currentDocument(), true); }
 
     bool confirmSave(Document *document) {
-        if (!document || !document->editor->document()->isModified())
+        if (!document || !document->modified)
             return true;
         const QString name = document->path.isEmpty() ? "Untitled" : QFileInfo(document->path).fileName();
         const auto choice = QMessageBox::question(
@@ -564,10 +605,23 @@ private:
         if (!confirmSave(document))
             return false;
         pane->removeTab(index);
+        document->views.removeAll(editor);
         bool stillOpen = false;
         for (auto *p : {leftTabs, rightTabs}) if (p)
             for (int i = 0; i < p->count(); ++i) stillOpen |= p->widget(i)->property("document").value<void *>() == document;
-        if (!stillOpen) delete document;
+        if (stillOpen) {
+            if (document->editor == editor) {
+                for (auto *p : {leftTabs, rightTabs}) if (p) {
+                    for (int i = 0; i < p->count(); ++i) {
+                        if (p->widget(i)->property("document").value<void *>() == document) {
+                            document->editor = qobject_cast<QPlainTextEdit *>(p->widget(i));
+                            break;
+                        }
+                    }
+                    if (document->editor != editor) break;
+                }
+            }
+        }
         editor->deleteLater();
         if (rightTabs && (leftTabs->count() == 0 || rightTabs->count() == 0))
             collapseSplit();
