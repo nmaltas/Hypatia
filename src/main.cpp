@@ -469,6 +469,23 @@ private:
     }
 
     void openDocumentPath(const QString &path) {
+        const QString requestedPath = QFileInfo(path).canonicalFilePath().isEmpty()
+            ? QFileInfo(path).absoluteFilePath() : QFileInfo(path).canonicalFilePath();
+        for (auto *pane : {leftTabs, rightTabs}) if (pane) {
+            for (int i = 0; i < pane->count(); ++i) {
+                auto *document = static_cast<Document *>(pane->widget(i)->property("document").value<void *>());
+                const QFileInfo existingInfo(document->path);
+                const QString existingPath = existingInfo.canonicalFilePath().isEmpty()
+                    ? existingInfo.absoluteFilePath() : existingInfo.canonicalFilePath();
+                if (existingPath != requestedPath) continue;
+                if (pane == activeTabs) {
+                    pane->setCurrentIndex(i);
+                } else {
+                    addDocumentView(document);
+                }
+                return;
+            }
+        }
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
             QMessageBox::warning(this, "Open failed", file.errorString());
@@ -480,6 +497,22 @@ private:
         document->editor->setPlainText(stream.readAll());
         document->editor->document()->setModified(false);
         updateTabTitle(document);
+    }
+
+    void addDocumentView(Document *document) {
+        auto *view = new LineNumberEditor(activeTabs);
+        view->setDocument(document->editor->document());
+        view->setBreakpoints(&document->breakpoints);
+        view->setLineWrapMode(wordWrapEnabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+        view->setAcceptDrops(true);
+        view->installEventFilter(this);
+        view->viewport()->installEventFilter(this);
+        view->onFilesDropped = [this](const QStringList &paths) {
+            for (const auto &path : paths) openDocumentPath(path);
+        };
+        const int index = activeTabs->addTab(view, tabLabel(document));
+        view->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
+        activeTabs->setCurrentIndex(index);
     }
 
     bool saveDocument(Document *document, bool askPath) {
@@ -598,16 +631,10 @@ private:
         auto *document = static_cast<Document *>(widget->property("document").value<void *>());
         const int total = leftTabs->count() + rightTabs->count();
         if (total == 1) {
-            auto *clone = new LineNumberEditor(target);
-            clone->setDocument(document->editor->document());
-            clone->installEventFilter(this);
-            clone->viewport()->installEventFilter(this);
-            clone->setBreakpoints(&document->breakpoints);
-            clone->setAcceptDrops(true);
-            clone->onFilesDropped = [this](const QStringList &paths) { for (const auto &path : paths) openDocumentPath(path); };
-            clone->setLineWrapMode(wordWrapEnabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
-            clone->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
-            target->insertTab(insertionIndex, clone, tabLabel(document));
+            auto *previousActive = activeTabs;
+            activeTabs = target;
+            addDocumentView(document);
+            activeTabs = previousActive;
         } else {
             source->removeTab(index);
             target->insertTab(insertionIndex, widget, tabLabel(document));
