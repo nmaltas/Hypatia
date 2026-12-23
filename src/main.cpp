@@ -584,6 +584,14 @@ private:
         if (target != leftTabs && target != rightTabs) target = source == leftTabs ? rightTabs : leftTabs;
         if (target == source) target = source == leftTabs ? rightTabs : leftTabs;
         if (!target) return;
+        auto *movingDocument = static_cast<Document *>(source->widget(index)->property("document").value<void *>());
+        for (int i = 0; i < target->count(); ++i) {
+            if (target->widget(i)->property("document").value<void *>() == movingDocument) {
+                source->setCurrentIndex(index);
+                activeTabs = source;
+                return;
+            }
+        }
         if (insertionIndex < 0) insertionIndex = target->count();
         insertionIndex = qBound(0, insertionIndex, target->count());
         QWidget *widget = source->widget(index);
