@@ -40,6 +40,16 @@
 #include <QAbstractItemView>
 #include <QShowEvent>
 #include <QHideEvent>
+#include <QSyntaxHighlighter>
+#include <QTextCharFormat>
+#include <QTextBlockUserData>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QColor>
+#include <QHash>
 #include <functional>
 
 namespace {
@@ -53,6 +63,148 @@ struct Document {
     QSet<int> breakpoints;
     bool modified = false;
     bool syncing = false;
+};
+
+struct OperatorPair {
+    QString start;
+    QString end;
+    QString color;
+};
+
+struct PersonalStyleConfig {
+    QString suffixes;
+    QList<OperatorPair> parentheses = QList<OperatorPair>(10);
+    QString lineComment;
+    QString lineCommentColor;
+    OperatorPair blockComment;
+    OperatorPair highlight;
+};
+
+struct HighlightState final : QTextBlockUserData {
+    bool inBlockComment = false;
+    bool inHighlight = false;
+    QVector<int> openPairs;
+};
+
+static bool isConfiguredForPath(const PersonalStyleConfig &config, const QString &path) {
+    if (path.isEmpty()) return false;
+    const QString suffix = "." + QFileInfo(path).suffix();
+    if (suffix == ".") return false;
+    for (const QString &entry : config.suffixes.split(',', Qt::SkipEmptyParts))
+        if (entry.trimmed().compare(suffix, Qt::CaseInsensitive) == 0) return true;
+    return false;
+}
+
+class PersonalHighlighter final : public QSyntaxHighlighter {
+public:
+    explicit PersonalHighlighter(QTextDocument *document) : QSyntaxHighlighter(document) {}
+    void setStyle(PersonalStyleConfig style, bool enabled) {
+        config = std::move(style);
+        active = enabled;
+        rehighlight();
+    }
+
+protected:
+    void highlightBlock(const QString &text) override {
+        if (!active) { setCurrentBlockUserData(new HighlightState); setCurrentBlockState(0); return; }
+        HighlightState state;
+        if (currentBlock().previous().isValid())
+            if (auto *previous = dynamic_cast<HighlightState *>(currentBlock().previous().userData())) state = *previous;
+        const auto setColor = [this](int start, int length, const QString &color) {
+            if (length > 0 && QColor::isValidColor(color)) {
+                QTextCharFormat format;
+                format.setForeground(QColor(color));
+                setFormat(start, length, format);
+            }
+        };
+        auto tokenAt = [&text](int position, const QString &token) {
+            return !token.isEmpty() && position + token.size() <= text.size() &&
+                   text.mid(position, token.size()) == token;
+        };
+        int i = 0;
+        while (i < text.size()) {
+            if (state.inBlockComment) {
+                if (tokenAt(i, config.blockComment.end)) {
+                    setColor(i, config.blockComment.end.size(), config.blockComment.color);
+                    i += config.blockComment.end.size();
+                    state.inBlockComment = false;
+                } else {
+                    setColor(i, 1, config.blockComment.color);
+                    ++i;
+                }
+                continue;
+            }
+
+            // Comment markers always take precedence, including inside highlight spans.
+            const bool lineMatches = tokenAt(i, config.lineComment);
+            const bool blockMatches = tokenAt(i, config.blockComment.start);
+            if (lineMatches || blockMatches) {
+                const bool line = lineMatches && (!blockMatches || config.lineComment.size() >= config.blockComment.start.size());
+                const QString color = line ? config.lineCommentColor : config.blockComment.color;
+                const QString marker = line ? config.lineComment : config.blockComment.start;
+                setColor(i, text.size() - i, color);
+                if (!line) state.inBlockComment = true;
+                i += marker.size();
+                if (line) break;
+                continue;
+            }
+
+            if (state.inHighlight && tokenAt(i, config.highlight.end)) {
+                setColor(i, config.highlight.end.size(), config.highlight.color);
+                i += config.highlight.end.size();
+                state.inHighlight = false;
+                continue;
+            }
+            if (!state.inHighlight && tokenAt(i, config.highlight.start)) {
+                setColor(i, config.highlight.start.size(), config.highlight.color);
+                i += config.highlight.start.size();
+                state.inHighlight = true;
+                continue;
+            }
+            if (state.inHighlight) {
+                setColor(i, 1, config.highlight.color);
+                ++i;
+                continue;
+            }
+
+            int bestPair = -1;
+            bool isStart = false;
+            int bestLength = 0;
+            for (int pairIndex = 0; pairIndex < config.parentheses.size(); ++pairIndex) {
+                const auto &pair = config.parentheses[pairIndex];
+                if (tokenAt(i, pair.start) && pair.start.size() > bestLength) {
+                    bestPair = pairIndex; isStart = true; bestLength = pair.start.size();
+                }
+                if (tokenAt(i, pair.end) && pair.end.size() > bestLength) {
+                    bestPair = pairIndex; isStart = false; bestLength = pair.end.size();
+                }
+            }
+            if (bestPair >= 0) {
+                const auto &pair = config.parentheses[bestPair];
+                const bool validOpen = isStart && (state.openPairs.isEmpty() || bestPair >= state.openPairs.last());
+                const bool validClose = !isStart && !state.openPairs.isEmpty() && state.openPairs.last() == bestPair;
+                if (validOpen || validClose) {
+                    setColor(i, bestLength, pair.color);
+                    if (validOpen) state.openPairs.push_back(bestPair);
+                    else state.openPairs.removeLast();
+                    i += bestLength;
+                    continue;
+                }
+            }
+            ++i;
+        }
+        setCurrentBlockUserData(new HighlightState(state));
+        quint32 stateHash = 2166136261u;
+        stateHash = (stateHash ^ (state.inBlockComment ? 1u : 0u)) * 16777619u;
+        stateHash = (stateHash ^ (state.inHighlight ? 1u : 0u)) * 16777619u;
+        for (int pairIndex : state.openPairs)
+            stateHash = (stateHash ^ quint32(pairIndex + 1)) * 16777619u;
+        setCurrentBlockState(int(stateHash & 0x7fffffff));
+    }
+
+private:
+    PersonalStyleConfig config;
+    bool active = false;
 };
 
 class LineNumberEditor;
@@ -308,6 +460,224 @@ public:
     }
 };
 
+class PersonalStyleDialog final : public QDialog {
+public:
+    explicit PersonalStyleDialog(PersonalStyleConfig initial, QWidget *parent = nullptr)
+        : QDialog(parent), value(std::move(initial)) {
+        setWindowTitle("Personal Style");
+        auto *layout = new QVBoxLayout(this);
+        layout->setSpacing(4);
+        layout->setSizeConstraint(QLayout::SetFixedSize);
+        auto *suffixRow = new QHBoxLayout;
+        suffixRow->addWidget(new QLabel("File suffixes:", this));
+        suffixInput = new QLineEdit(value.suffixes, this);
+        suffixInput->setPlaceholderText(".abc");
+        suffixRow->addWidget(suffixInput);
+        layout->addLayout(suffixRow);
+
+        auto *operators = new QWidget(this);
+        operators->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        auto *operatorLayout = new QVBoxLayout(operators);
+        operatorLayout->setContentsMargins(0, 0, 0, 0);
+        operatorLayout->setSpacing(2);
+        layout->addWidget(new QLabel("Delimiter pairs — nesting order: lower-numbered pairs can contain higher-numbered pairs.", this));
+        for (int i = 0; i < 10; ++i) {
+            auto *row = new QWidget(operators);
+            row->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+            auto *rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(0, 0, 0, 0);
+            rowLayout->addWidget(new QLabel(QString::number(i + 1) + ".", row));
+            rowLayout->addWidget(new QLabel("Open", row));
+            auto *start = new QLineEdit(value.parentheses[i].start, row);
+            rowLayout->addWidget(start, 2);
+            rowLayout->addWidget(new QLabel("Close", row));
+            auto *end = new QLineEdit(value.parentheses[i].end, row);
+            rowLayout->addWidget(end, 2);
+            rowLayout->addWidget(new QLabel("Color", row));
+            auto *color = new QLineEdit(value.parentheses[i].color, row);
+            color->setPlaceholderText("#00FF00");
+            rowLayout->addWidget(color, 1);
+            starts.push_back(start);
+            ends.push_back(end);
+            colors.push_back(color);
+            rows.push_back(row);
+            operatorLayout->addWidget(row);
+        }
+        layout->addWidget(operators, 0, Qt::AlignTop);
+
+        auto addOperatorRow = [this, layout](const QString &name, bool paired,
+                                             QLineEdit *first, QLineEdit *second, QLineEdit *color) {
+            auto *row = new QWidget(this);
+            auto *rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(0, 0, 0, 0);
+            rowLayout->setSpacing(4);
+            auto *nameLabel = new QLabel(name, row);
+            nameLabel->setFixedWidth(110);
+            rowLayout->addWidget(nameLabel);
+            if (paired) {
+                rowLayout->addWidget(new QLabel("Start", row));
+                rowLayout->addWidget(first, 2);
+                rowLayout->addWidget(new QLabel("End", row));
+                rowLayout->addWidget(second, 2);
+            } else {
+                rowLayout->addWidget(first, 1);
+            }
+            rowLayout->addWidget(new QLabel("Color", row));
+            color->setPlaceholderText("#RRGGBB");
+            color->setFixedWidth(100);
+            rowLayout->addWidget(color);
+            layout->addWidget(row);
+        };
+        lineInput = new QLineEdit(value.lineComment, this);
+        lineColorInput = new QLineEdit(value.lineCommentColor, this);
+        blockStartInput = new QLineEdit(value.blockComment.start, this);
+        blockEndInput = new QLineEdit(value.blockComment.end, this);
+        blockColorInput = new QLineEdit(value.blockComment.color, this);
+        highlightStartInput = new QLineEdit(value.highlight.start, this);
+        highlightEndInput = new QLineEdit(value.highlight.end, this);
+        highlightColorInput = new QLineEdit(value.highlight.color, this);
+        addOperatorRow("Line comment", false, lineInput, nullptr, lineColorInput);
+        addOperatorRow("Block comment", true, blockStartInput, blockEndInput, blockColorInput);
+        addOperatorRow("Highlight", true, highlightStartInput, highlightEndInput, highlightColorInput);
+
+        auto *buttons = new QDialogButtonBox(this);
+        auto *apply = buttons->addButton("Apply", QDialogButtonBox::AcceptRole);
+        buttons->addButton(QDialogButtonBox::Cancel);
+        connect(apply, &QPushButton::clicked, this, [this] { applyIfValid(); });
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        layout->addWidget(buttons);
+        connect(starts[0], &QLineEdit::textChanged, this, [this] { updateRows(); });
+        connect(ends[0], &QLineEdit::textChanged, this, [this] { updateRows(); });
+        connect(colors[0], &QLineEdit::textChanged, this, [this] { updateRows(); });
+        for (int i = 1; i < starts.size(); ++i) {
+            connect(starts[i], &QLineEdit::textChanged, this, [this] { updateRows(); });
+            connect(ends[i], &QLineEdit::textChanged, this, [this] { updateRows(); });
+            connect(colors[i], &QLineEdit::textChanged, this, [this] { updateRows(); });
+        }
+        updateRows();
+    }
+
+    PersonalStyleConfig config() const { return value; }
+
+private:
+    PersonalStyleConfig value;
+    QLineEdit *suffixInput = nullptr;
+    QVector<QLineEdit *> starts, ends, colors;
+    QVector<QWidget *> rows;
+    QVector<bool> wasActive = QVector<bool>(10, false);
+    bool updatingRows = false;
+    QLineEdit *lineInput = nullptr, *lineColorInput = nullptr;
+    QLineEdit *blockStartInput = nullptr, *blockEndInput = nullptr, *blockColorInput = nullptr;
+    QLineEdit *highlightStartInput = nullptr, *highlightEndInput = nullptr, *highlightColorInput = nullptr;
+
+    static bool colorValid(const QString &text) {
+        static const QRegularExpression hex("^#[0-9A-Fa-f]{6}$");
+        return text.isEmpty() || hex.match(text).hasMatch();
+    }
+
+    void updateRows() {
+        if (updatingRows) return;
+        updatingRows = true;
+        bool enabled = true;
+        for (int i = 0; i < rows.size(); ++i) {
+            rows[i]->setEnabled(enabled);
+            if (enabled && !wasActive[i] && colors[i]->text().trimmed().isEmpty())
+                colors[i]->setText("#00FF00");
+            wasActive[i] = enabled;
+            enabled = enabled && !starts[i]->text().isEmpty() && !ends[i]->text().isEmpty() &&
+                      !colors[i]->text().trimmed().isEmpty();
+        }
+        updatingRows = false;
+    }
+
+    void applyIfValid() {
+        PersonalStyleConfig candidate;
+        candidate.suffixes = suffixInput->text().trimmed();
+        const QStringList suffixes = candidate.suffixes.split(',', Qt::SkipEmptyParts);
+        QSet<QString> seenSuffixes;
+        for (QString suffix : suffixes) {
+            suffix = suffix.trimmed();
+            if (suffix.size() < 2 || !suffix.startsWith('.') || suffix.contains('/') || suffix.contains('\\')) {
+                QMessageBox::warning(this, "Invalid suffix", "Each file suffix must start with a dot, for example .xyz.");
+                return;
+            }
+            const QString key = suffix.toLower();
+            if (seenSuffixes.contains(key)) {
+                QMessageBox::warning(this, "Duplicate suffix", "File suffixes must be unique, ignoring letter case.");
+                return;
+            }
+            seenSuffixes.insert(key);
+        }
+
+        QSet<QString> usedOperators;
+        auto addOperator = [&usedOperators](const QString &op) {
+            if (op.isEmpty()) return true;
+            if (usedOperators.contains(op)) return false;
+            usedOperators.insert(op);
+            return true;
+        };
+        for (int i = 0; i < starts.size(); ++i) {
+            if (!rows[i]->isEnabled()) {
+                candidate.parentheses[i] = {};
+                continue;
+            }
+            const QString start = starts[i]->text();
+            const QString end = ends[i]->text();
+            const QString color = colors[i]->text().trimmed();
+            if (start.isEmpty() != end.isEmpty()) {
+                QMessageBox::warning(this, "Incomplete pair", QString("Delimiter pair %1 needs both an opening and closing operator.").arg(i + 1));
+                return;
+            }
+            if (!start.isEmpty() && !colorValid(color)) {
+                QMessageBox::warning(this, "Invalid color", QString("Delimiter pair %1 color must use #RRGGBB.").arg(i + 1));
+                return;
+            }
+            if (!start.isEmpty() && color.isEmpty()) {
+                QMessageBox::warning(this, "Missing color", QString("Delimiter pair %1 needs a color.").arg(i + 1));
+                return;
+            }
+            if (!addOperator(start) || !addOperator(end)) {
+                QMessageBox::warning(this, "Duplicate operator", "Each operator string must be unique across all settings.");
+                return;
+            }
+            candidate.parentheses[i] = {start, end, color};
+        }
+
+        candidate.lineComment = lineInput->text();
+        candidate.lineCommentColor = lineColorInput->text().trimmed();
+        candidate.blockComment = {blockStartInput->text(), blockEndInput->text(), blockColorInput->text().trimmed()};
+        candidate.highlight = {highlightStartInput->text(), highlightEndInput->text(), highlightColorInput->text().trimmed()};
+        if (candidate.blockComment.start.isEmpty() != candidate.blockComment.end.isEmpty() ||
+            candidate.highlight.start.isEmpty() != candidate.highlight.end.isEmpty()) {
+            QMessageBox::warning(this, "Incomplete pair", "Block comment and highlight settings each need both operators, or neither.");
+            return;
+        }
+        const QList<QPair<QString, QString>> singleOperators = {
+            {candidate.lineComment, candidate.lineCommentColor},
+            {candidate.blockComment.start, candidate.blockComment.color},
+            {candidate.blockComment.end, candidate.blockComment.color},
+            {candidate.highlight.start, candidate.highlight.color},
+            {candidate.highlight.end, candidate.highlight.color}
+        };
+        for (const auto &entry : singleOperators) {
+            if (!entry.first.isEmpty() && entry.second.isEmpty()) {
+                QMessageBox::warning(this, "Missing color", "Every configured operator needs a color.");
+                return;
+            }
+            if (!entry.first.isEmpty() && !colorValid(entry.second)) {
+                QMessageBox::warning(this, "Invalid color", "Colors must use #RRGGBB.");
+                return;
+            }
+            if (!addOperator(entry.first)) {
+                QMessageBox::warning(this, "Duplicate operator", "Each operator string must be unique across all settings.");
+                return;
+            }
+        }
+        value = std::move(candidate);
+        accept();
+    }
+};
+
 class PaneTabBar final : public QTabBar {
 public:
     explicit PaneTabBar(QWidget *parent = nullptr) : QTabBar(parent) { setAcceptDrops(true); }
@@ -353,6 +723,7 @@ public:
         QCoreApplication::setOrganizationName("Hypatia");
         QCoreApplication::setApplicationName("Hypatia");
         wordWrapEnabled = QSettings().value("editor/wordWrap", true).toBool();
+        loadPersonalStyle();
         setWindowTitle("Hypatia");
         resize(900, 650);
         setAcceptDrops(true);
@@ -378,6 +749,14 @@ public:
         addAction(settingsMenu, "&Keybinds…", QKeySequence(), [this] {
             KeybindDialog dialog(this);
             dialog.exec();
+        });
+        addAction(settingsMenu, "Personal Style…", QKeySequence(), [this] {
+            PersonalStyleDialog dialog(personalStyle, this);
+            if (dialog.exec() == QDialog::Accepted) {
+                personalStyle = dialog.config();
+                savePersonalStyle();
+                refreshPersonalStyle();
+            }
         });
 
         auto *viewMenu = menuBar()->addMenu("&View");
@@ -476,6 +855,59 @@ private:
     Qt::Orientation splitOrientation = Qt::Horizontal;
     FindReplaceDialog *findDialog = nullptr;
     bool wordWrapEnabled = true;
+    PersonalStyleConfig personalStyle;
+    QHash<QPlainTextEdit *, PersonalHighlighter *> highlighters;
+
+    void loadPersonalStyle() {
+        const QJsonObject root = QJsonDocument::fromJson(QSettings().value("personalStyle/config").toByteArray()).object();
+        personalStyle.suffixes = root.value("suffixes").toString();
+        const QJsonArray pairs = root.value("parentheses").toArray();
+        for (int i = 0; i < qMin(10, pairs.size()); ++i) {
+            const auto object = pairs[i].toObject();
+            personalStyle.parentheses[i] = {object.value("start").toString(), object.value("end").toString(), object.value("color").toString()};
+        }
+        personalStyle.lineComment = root.value("lineComment").toString();
+        personalStyle.lineCommentColor = root.value("lineCommentColor").toString();
+        auto readPair = [&root](const QString &key) {
+            const auto object = root.value(key).toObject();
+            return OperatorPair{object.value("start").toString(), object.value("end").toString(), object.value("color").toString()};
+        };
+        personalStyle.blockComment = readPair("blockComment");
+        personalStyle.highlight = readPair("highlight");
+    }
+
+    void savePersonalStyle() {
+        QJsonObject root;
+        root["suffixes"] = personalStyle.suffixes;
+        QJsonArray pairs;
+        for (const auto &pair : personalStyle.parentheses)
+            pairs.append(QJsonObject{{"start", pair.start}, {"end", pair.end}, {"color", pair.color}});
+        root["parentheses"] = pairs;
+        root["lineComment"] = personalStyle.lineComment;
+        root["lineCommentColor"] = personalStyle.lineCommentColor;
+        root["blockComment"] = QJsonObject{{"start", personalStyle.blockComment.start}, {"end", personalStyle.blockComment.end}, {"color", personalStyle.blockComment.color}};
+        root["highlight"] = QJsonObject{{"start", personalStyle.highlight.start}, {"end", personalStyle.highlight.end}, {"color", personalStyle.highlight.color}};
+        QSettings().setValue("personalStyle/config", QJsonDocument(root).toJson(QJsonDocument::Compact));
+    }
+
+    void updateDocumentHighlighting(Document *document) {
+        if (!document) return;
+        const bool enabled = isConfiguredForPath(personalStyle, document->path);
+        for (auto *view : document->views)
+            if (highlighters.contains(view)) highlighters.value(view)->setStyle(personalStyle, enabled);
+    }
+
+    void refreshPersonalStyle() {
+        QSet<Document *> updated;
+        for (auto *pane : {leftTabs, rightTabs}) if (pane)
+            for (int i = 0; i < pane->count(); ++i) {
+                auto *document = static_cast<Document *>(pane->widget(i)->property("document").value<void *>());
+                if (document && !updated.contains(document)) {
+                    updated.insert(document);
+                    updateDocumentHighlighting(document);
+                }
+            }
+    }
 
     static void addAction(QMenu *menu, const QString &label, const QKeySequence &shortcut,
                           const std::function<void()> &callback) {
@@ -512,6 +944,7 @@ private:
     void newDocument(const QString &path = {}) {
         auto *document = new Document;
         document->editor = new LineNumberEditor(activeTabs);
+        highlighters.insert(document->editor, new PersonalHighlighter(document->editor->document()));
         registerDocumentView(document, document->editor);
         static_cast<LineNumberEditor *>(document->editor)->setBreakpoints(&document->breakpoints);
         document->editor->installEventFilter(this);
@@ -527,6 +960,7 @@ private:
         const int index = activeTabs->addTab(document->editor, tabLabel(document));
         activeTabs->widget(index)->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
         activeTabs->setCurrentIndex(index);
+        updateDocumentHighlighting(document);
         updateWindowTitle();
     }
 
@@ -583,11 +1017,13 @@ private:
         document->editor->setPlainText(stream.readAll());
         document->modified = false;
         for (auto *view : document->views) view->document()->setModified(false);
+        updateDocumentHighlighting(document);
         updateTabTitle(document);
     }
 
     void addDocumentView(Document *document) {
         auto *view = new LineNumberEditor(activeTabs);
+        highlighters.insert(view, new PersonalHighlighter(view->document()));
         view->setPlainText(document->text);
         view->document()->setModified(document->modified);
         registerDocumentView(document, view);
@@ -602,6 +1038,7 @@ private:
         const int index = activeTabs->addTab(view, tabLabel(document));
         view->setProperty("document", QVariant::fromValue(static_cast<void *>(document)));
         activeTabs->setCurrentIndex(index);
+        updateDocumentHighlighting(document);
     }
 
     void registerDocumentView(Document *document, QPlainTextEdit *view) {
@@ -633,6 +1070,7 @@ private:
                 delete document;
             }
         });
+        connect(view, &QObject::destroyed, this, [this, view] { highlighters.remove(view); });
     }
 
     bool saveDocument(Document *document, bool askPath) {
@@ -658,6 +1096,7 @@ private:
         document->path = path;
         document->modified = false;
         for (auto *view : document->views) view->document()->setModified(false);
+        updateDocumentHighlighting(document);
         updateTabTitle(document);
         return true;
     }
