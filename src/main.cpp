@@ -34,6 +34,7 @@
 #include <QDropEvent>
 #include <QMimeData>
 #include <QDrag>
+#include <QIcon>
 #include <functional>
 
 namespace {
@@ -788,7 +789,11 @@ private:
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName("Hypatia");
+    QGuiApplication::setDesktopFileName("hypatia");
+    const QIcon icon(":/icons/hypatia.png");
+    app.setWindowIcon(icon);
     NotepadWindow window;
+    window.setWindowIcon(icon);
     window.show();
     return app.exec();
 }

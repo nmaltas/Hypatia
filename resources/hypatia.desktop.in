@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hypatia
+Comment=Lightweight text editor
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/hypatia
+Icon=hypatia
+Terminal=false
+Categories=Utility;TextEditor;
+StartupWMClass=hypatia
