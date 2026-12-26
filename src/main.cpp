@@ -38,6 +38,8 @@
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QAbstractItemView>
+#include <QShowEvent>
+#include <QHideEvent>
 #include <functional>
 
 namespace {
@@ -210,12 +212,19 @@ public:
 
         auto *buttons = new QHBoxLayout;
         auto *findNext = new QPushButton("Find next", this);
-        auto *replaceOne = new QPushButton("Replace", this);
+        auto *replaceOne = new QPushButton("&Replace", this);
         auto *replaceAll = new QPushButton("Replace all", this);
         buttons->addWidget(findNext);
         buttons->addWidget(replaceOne);
         buttons->addWidget(replaceAll);
         layout->addLayout(buttons);
+
+        replaceShortcut = new QShortcut(QKeySequence(Qt::Key_R), this);
+        replaceShortcut->setContext(Qt::ApplicationShortcut);
+        replaceShortcut->setEnabled(false);
+        connect(replaceShortcut, &QShortcut::activated, this, [this] { if (onReplace) onReplace(); });
+        connect(qApp, &QApplication::focusChanged, this,
+                [this](QWidget *, QWidget *) { updateReplaceShortcut(); });
 
         connect(findNext, &QPushButton::clicked, this, [this] { if (onFind) onFind(); });
         connect(replaceOne, &QPushButton::clicked, this, [this] { if (onReplace) onReplace(); });
@@ -223,6 +232,7 @@ public:
     }
 
     QString findText() const { return findInput->text(); }
+    void setFindText(const QString &text) { findInput->setText(text); }
     QString replacementText() const { return replaceInput->text(); }
     bool isCaseSensitive() const { return caseSensitive->isChecked(); }
     bool isWholeWord() const { return wholeWord->isChecked(); }
@@ -231,11 +241,28 @@ public:
     std::function<void()> onReplace;
     std::function<void()> onReplaceAll;
 
+protected:
+    void showEvent(QShowEvent *event) override {
+        QDialog::showEvent(event);
+        updateReplaceShortcut();
+    }
+    void hideEvent(QHideEvent *event) override {
+        replaceShortcut->setEnabled(false);
+        QDialog::hideEvent(event);
+    }
+
 private:
     QLineEdit *findInput = nullptr;
     QLineEdit *replaceInput = nullptr;
     QCheckBox *caseSensitive = nullptr;
     QCheckBox *wholeWord = nullptr;
+    QShortcut *replaceShortcut = nullptr;
+
+    void updateReplaceShortcut() {
+        QWidget *focus = QApplication::focusWidget();
+        const bool typingInField = focus == findInput || focus == replaceInput;
+        replaceShortcut->setEnabled(isVisible() && !typingInField);
+    }
 };
 
 class KeybindDialog final : public QDialog {
@@ -259,7 +286,7 @@ public:
             {"New tab", "Ctrl+N"}, {"Open file", "Ctrl+O"},
             {"Save", "Ctrl+S"}, {"Save as", "Ctrl+Shift+S"},
             {"Close tab", "Ctrl+W"}, {"Quit Hypatia", "Ctrl+Q"},
-            {"Find and replace", "Ctrl+F"},
+            {"Find and replace", "Ctrl+F"}, {"Replace current match", "R"},
             {"Select all", "Ctrl+A"}, {"Copy", "Ctrl+C; Ctrl+Insert"},
             {"Paste", "Ctrl+V; Shift+Insert"}, {"Cut", "Ctrl+X; Shift+Delete"},
             {"Undo", "Ctrl+Z"}, {"Redo", "Ctrl+Y"},
@@ -759,6 +786,11 @@ private:
             findDialog->onFind = [this] { findNext(); };
             findDialog->onReplace = [this] { replaceCurrent(); };
             findDialog->onReplaceAll = [this] { replaceAll(); };
+        }
+        if (activeTabs && activeTabs->currentIndex() >= 0) {
+            auto *editor = qobject_cast<QPlainTextEdit *>(activeTabs->currentWidget());
+            if (editor && editor->textCursor().hasSelection())
+                findDialog->setFindText(editor->textCursor().selectedText());
         }
         findDialog->show();
         findDialog->raise();
