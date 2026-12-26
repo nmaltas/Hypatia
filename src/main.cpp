@@ -674,8 +674,10 @@ private:
         auto *movingDocument = static_cast<Document *>(source->widget(index)->property("document").value<void *>());
         for (int i = 0; i < target->count(); ++i) {
             if (target->widget(i)->property("document").value<void *>() == movingDocument) {
-                source->setCurrentIndex(index);
-                activeTabs = source;
+                target->setCurrentIndex(i);
+                activeTabs = target;
+                if (auto *editor = qobject_cast<QPlainTextEdit *>(target->widget(i)))
+                    editor->setFocus();
                 return;
             }
         }
