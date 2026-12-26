@@ -35,6 +35,9 @@
 #include <QMimeData>
 #include <QDrag>
 #include <QIcon>
+#include <QTableWidget>
+#include <QHeaderView>
+#include <QAbstractItemView>
 #include <functional>
 
 namespace {
@@ -235,6 +238,49 @@ private:
     QCheckBox *wholeWord = nullptr;
 };
 
+class KeybindDialog final : public QDialog {
+public:
+    explicit KeybindDialog(QWidget *parent = nullptr) : QDialog(parent) {
+        setWindowTitle("Keybinds");
+        resize(680, 520);
+        auto *layout = new QVBoxLayout(this);
+        auto *table = new QTableWidget(this);
+        table->setColumnCount(3);
+        table->setHorizontalHeaderLabels({"Action", "Shortcut", "Customizable"});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->verticalHeader()->hide();
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+
+        const QList<QStringList> bindings = {
+            {"New tab", "Ctrl+N"}, {"Open file", "Ctrl+O"},
+            {"Save", "Ctrl+S"}, {"Save as", "Ctrl+Shift+S"},
+            {"Close tab", "Ctrl+W"}, {"Quit Hypatia", "Ctrl+Q"},
+            {"Find and replace", "Ctrl+F"},
+            {"Select all", "Ctrl+A"}, {"Copy", "Ctrl+C; Ctrl+Insert"},
+            {"Paste", "Ctrl+V; Shift+Insert"}, {"Cut", "Ctrl+X; Shift+Delete"},
+            {"Undo", "Ctrl+Z"}, {"Redo", "Ctrl+Y"},
+            {"Delete to end of line", "Ctrl+K"},
+            {"Move cursor one word left", "Ctrl+Left"},
+            {"Move cursor one word right", "Ctrl+Right"},
+            {"Move cursor one word up", "Ctrl+Up"},
+            {"Move cursor one word down", "Ctrl+Down"},
+            {"Move cursor to document start", "Ctrl+Home"},
+            {"Move cursor to document end", "Ctrl+End"}
+        };
+        table->setRowCount(bindings.size());
+        for (int row = 0; row < bindings.size(); ++row) {
+            table->setItem(row, 0, new QTableWidgetItem(bindings[row][0]));
+            table->setItem(row, 1, new QTableWidgetItem(bindings[row][1]));
+            table->setItem(row, 2, new QTableWidgetItem("No"));
+        }
+        layout->addWidget(table);
+    }
+};
+
 class PaneTabBar final : public QTabBar {
 public:
     explicit PaneTabBar(QWidget *parent = nullptr) : QTabBar(parent) { setAcceptDrops(true); }
@@ -300,6 +346,12 @@ public:
 
         auto *editMenu = menuBar()->addMenu("&Edit");
         addAction(editMenu, "&Find and Replace…", QKeySequence::Find, [this] { showFindReplace(); });
+
+        auto *settingsMenu = menuBar()->addMenu("&Settings");
+        addAction(settingsMenu, "&Keybinds…", QKeySequence(), [this] {
+            KeybindDialog dialog(this);
+            dialog.exec();
+        });
 
         auto *viewMenu = menuBar()->addMenu("&View");
         auto *wrapAction = viewMenu->addAction("Word wrap");
