@@ -329,7 +329,7 @@ protected:
             bool belongsToPane = watched == pane || watched == pane->tabBar();
             for (int i = 0; i < pane->count() && !belongsToPane; ++i) {
                 auto *editor = qobject_cast<QPlainTextEdit *>(pane->widget(i));
-                belongsToPane = watched == editor || watched == editor->viewport();
+                belongsToPane = watched == editor || (editor && watched == editor->viewport());
             }
             if (belongsToPane) { activeTabs = pane; break; }
         }
